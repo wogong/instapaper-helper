@@ -7,6 +7,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 import nh3
+import resvg_py
 import trafilatura
 import wechat_article_parser as wechat
 from bs4 import BeautifulSoup
@@ -82,7 +83,13 @@ def extract(bookmark):
             title = meta.title or title
             author = meta.author or author
             published = meta.date or published
-        root = document.find("article") or document.find("main")
+        root = max(
+            document.find_all("article"),
+            key=lambda tag: len(tag.get_text(strip=True)),
+            default=None,
+        )
+        if root is None:
+            root = document.find("main")
         if not root:
             html = trafilatura.extract(
                 str(document),
@@ -129,7 +136,10 @@ def localize(body, directory: Path, page_url):
             image.decompose()
             continue
         if src not in images:
-            data = download(src).content
+            response = download(src)
+            data = response.content
+            if response.headers.get("content-type", "").startswith("image/svg+xml"):
+                data = resvg_py.svg_to_bytes(svg_string=response.text, width=1200, dpi=96)
             with Image.open(BytesIO(data)) as decoded:
                 decoded.load()
                 extension = decoded.format.lower()

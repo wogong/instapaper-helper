@@ -11,6 +11,7 @@ dependencies = [
   "pillow",
   "pysocks>=1.7.1",
   "python-dotenv",
+  "resvg-py>=0.5.0",
   "trafilatura",
   "wechat-article-parser==0.0.18",
 ]
