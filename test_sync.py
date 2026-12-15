@@ -3,6 +3,8 @@ import os
 import sqlite3
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -125,6 +127,21 @@ class SyncTest(unittest.TestCase):
         if path.endswith("/move"):
             self.archived.append(path)
         return httpx.Response(200, json={})
+
+    def test_rss_matches_homepage(self):
+        main.sync(self.db)
+        feed = ET.parse(main.SITE / "rss.xml")
+        items = feed.findall("channel/item")
+        urls = [main.page_url(key) for key in (3, 2, 1)]
+        self.assertEqual([item.findtext("guid") for item in items], urls)
+        self.assertEqual(items[0].findtext("link"), urls[0])
+        self.assertEqual(items[0].findtext("title"), "example.org")
+        self.assertEqual(items[1].findtext("title"), "标题")
+        self.assertEqual(items[0].findtext("description"), "摘要")
+        date = parsedate_to_datetime(items[0].findtext("pubDate"))
+        self.assertEqual(date.timestamp(), self.started + 3)
+        html = (main.SITE / "index.html").read_text()
+        self.assertIn('type="application/rss+xml" title="Savings" href="/rss.xml"', html)
 
     def test_write_back_before_next_article(self):
         events = []

@@ -1,4 +1,5 @@
 import argparse
+from email.utils import formatdate
 import fcntl
 import json
 import logging
@@ -10,6 +11,7 @@ import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -140,14 +142,34 @@ def prepare(db, job):
     advance(db, key, "ready", info=json.dumps(info))
 
 
+def write_rss(entries):
+    rss = ET.Element("rss", version="2.0")
+    channel = ET.SubElement(rss, "channel")
+    ET.SubElement(channel, "title").text = "Savings"
+    ET.SubElement(channel, "link").text = site_url() + "/"
+    ET.SubElement(channel, "description").text = "收藏文章与中文摘要"
+    ET.SubElement(channel, "language").text = "zh-CN"
+    for entry in entries:
+        item = ET.SubElement(channel, "item")
+        url = page_url(entry["id"])
+        ET.SubElement(item, "title").text = entry["title_zh"]
+        ET.SubElement(item, "link").text = url
+        ET.SubElement(item, "guid").text = url
+        ET.SubElement(item, "description").text = entry["summary"]
+        ET.SubElement(item, "pubDate").text = formatdate(entry["saved_at"], usegmt=True)
+    ET.ElementTree(rss).write(SITE / "rss.xml", encoding="utf-8", xml_declaration=True)
+
+
 def publish(db, key):
     entries = [
-        json.loads(row[0])
-        for row in db.execute(
-            "SELECT info FROM jobs WHERE info IS NOT NULL ORDER BY json_extract(bookmark,'$.time') DESC,id DESC"
+        dict(json.loads(info), saved_at=saved_at)
+        for info, saved_at in db.execute(
+            "SELECT info, json_extract(bookmark,'$.time') AS saved_at FROM jobs "
+            "WHERE info IS NOT NULL ORDER BY saved_at DESC,id DESC"
         )
     ]
     (SITE / "index.html").write_text(PAGE.render(entries=entries))
+    write_rss(entries)
     subprocess.run(
         [
             "node_modules/.bin/wrangler",

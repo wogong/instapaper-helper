@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
+<link rel="alternate" type="application/rss+xml" title="Savings" href="/rss.xml">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{ title_zh ~ ' · ' if title_zh else '' }}Savings</title>
 <style>
@@ -10,6 +11,7 @@ body {max-width:42rem;margin:3rem auto 6rem;padding:0 1.3rem;line-height:1.9;fon
 a,.translation {color:var(--accent)}
 header a,h1,h2 {font-family:Georgia,'Songti SC',serif;line-height:1.4}
 header a {font-size:1.6rem;font-style:italic;text-decoration:none}
+header a[rel="alternate"] {float:right;font:inherit}
 header,footer,.entry {border-bottom:1px solid #8885;padding:1.4rem 0}
 footer,small,.original {font-size:.95rem;color:var(--quiet)}
 .entry a {font-size:1.2rem;font-weight:600;text-decoration:none}
@@ -20,7 +22,7 @@ img,video {max-width:100%;height:auto}
 pre,table {display:block;overflow:auto;padding:1rem;background:#8881}
 td,th {padding:.3rem;border-bottom:1px solid #8885}
 </style>
-<header><a href="/">Savings</a></header>
+<header><a href="/">Savings</a><a rel="alternate" href="/rss.xml">RSS</a></header>
 {% if entries is defined %}
 <main>
 {% for entry in entries %}
