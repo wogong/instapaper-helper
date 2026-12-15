@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ title_zh ~ ' · ' if title_zh else '' }}Savings</title>
+<style>
+:root {color-scheme: light dark; --accent:#156457; --quiet:#626862; background:#fbfaf6; color:#222a26}
+@media(prefers-color-scheme:dark){:root{background:#18211f;color:#ebece6;--accent:#90d5c7;--quiet:#abbab4}}
+body {max-width:42rem;margin:3rem auto 6rem;padding:0 1.3rem;line-height:1.9;font-family:system-ui,sans-serif;overflow-wrap:anywhere}
+a,.translation {color:var(--accent)}
+header a,h1,h2 {font-family:Georgia,'Songti SC',serif;line-height:1.4}
+header a {font-size:1.6rem;font-style:italic;text-decoration:none}
+header,footer,.entry {border-bottom:1px solid #8885;padding:1.4rem 0}
+footer,small,.original {font-size:.95rem;color:var(--quiet)}
+.entry a {font-size:1.2rem;font-weight:600;text-decoration:none}
+.entry p {margin:.35rem 0}
+.translation {display:inline-block;margin:.35rem 0 .5rem}
+aside,blockquote {margin:2rem 0;padding-left:1.2rem;border-left:3px solid var(--accent)}
+img,video {max-width:100%;height:auto}
+pre,table {display:block;overflow:auto;padding:1rem;background:#8881}
+td,th {padding:.3rem;border-bottom:1px solid #8885}
+</style>
+<header><a href="/">Savings</a></header>
+{% if entries is defined %}
+<main>
+{% for entry in entries %}
+<div class="entry">
+<small>{{ entry.saved }} · {{ entry.source }}{% if entry.bilingual %} · 双语{% endif %}</small><br>
+<a href="/{{ entry.id }}/">{{ entry.title_zh }}</a>
+<p>{{ entry.summary }}</p>
+</div>
+{% endfor %}
+</main>
+{% else %}
+<article>
+<h1>{{ title_zh }}</h1>
+{% if bilingual %}<p class="original">{{ title }}</p>{% endif %}
+<small>{% if author and author != source %}{{ author }} · {% endif %}{{ source }} · {{ published }} <a href="{{ url }}">阅读原文</a></small>
+<aside><h2>AI 摘要</h2><p>{{ summary }}</p>
+<ul>{% for point in key_points %}<li>{{ point }}</li>{% endfor %}</ul></aside>
+<div id="text">{{ body | safe }}</div>
+<footer>本文收录自<a href="{{ url }}">{{ source }}</a>，供个人阅读与学习。文章及图片版权归原权利人所有，AI 摘要及译文仅供参考，以原文为准。若您是权利人且不允许转载，请<a href="mailto:{{ contact }}">联系站长</a>，我们会及时移除。</footer>
+</article>
+{% endif %}
+</html>

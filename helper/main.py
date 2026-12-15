@@ -1,0 +1,345 @@
+import argparse
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+import httpx
+from jinja2 import Environment, PackageLoader
+
+from . import ai, source
+
+DATA = Path("data")
+SITE = DATA / "site"
+PAGE = Environment(loader=PackageLoader("helper", "."), autoescape=True).get_template(
+    "page.html"
+)
+
+
+def site_url():
+    return os.environ.get("SITE_URL", "https://savings.wogong.net").rstrip("/")
+
+
+def page_url(key):
+    return f"{site_url()}/{key}/"
+
+
+def api(path="", payload=None, **params):
+    response = httpx.request(
+        "GET" if payload is None else "POST",
+        "https://www.instapaper.com/api/2/bookmarks" + path,
+        headers={"Authorization": "Bearer " + os.environ["INSTAPAPER_ACCESS_TOKEN"]},
+        params=params,
+        json=payload,
+        timeout=45,
+    )
+    return response.raise_for_status().json()
+
+
+def initialize(db):
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS sync(started INTEGER, since INTEGER);
+    CREATE TABLE IF NOT EXISTS answers(key TEXT PRIMARY KEY, result TEXT);
+    CREATE TABLE IF NOT EXISTS jobs(
+        id INTEGER PRIMARY KEY, bookmark TEXT, stage TEXT DEFAULT 'fetch',
+        info TEXT, replacement INTEGER, broken INTEGER, error TEXT,
+        failures INTEGER DEFAULT 0, retry_at INTEGER DEFAULT 0);
+    """)
+
+
+def collect(db):
+    now = int(time.time())
+    cursor = db.execute("SELECT started,since FROM sync").fetchone()
+    if not cursor:
+        api(limit=1)
+        with db:
+            db.execute("INSERT INTO sync VALUES (?,?)", (now, now - 1))
+        logging.info("同步起点已保存，等待新收藏")
+        return
+    started, since = cursor
+    offset = 0
+    with db:
+        while True:
+            page = api(since=since, offset=offset, limit=500)
+            deleted = page.get("deleted_ids", [])
+            for item in page["bookmarks"]:
+                url = urlsplit(item.get("url") or "")
+                if url.hostname == urlsplit(site_url()).hostname:
+                    key = url.path.strip("/")
+                    if key.isdecimal():
+                        db.execute(
+                            "UPDATE jobs SET replacement=? WHERE id=? AND stage='posting'",
+                            (item["id"], key),
+                        )
+                    continue
+                if (
+                    item["time"] <= started
+                    or item.get("private_source")
+                    or url.scheme not in ("https", "http")
+                    or item.get("category") in (1, 2, 3, 5, 6)
+                ):
+                    continue
+                added = db.execute(
+                    "INSERT OR IGNORE INTO jobs(id,bookmark) VALUES (?,?)",
+                    (item["id"], json.dumps(item)),
+                )
+                if added.rowcount:
+                    logging.info("新收藏 %d 已入队", item["id"])
+            for key in deleted:
+                db.execute(
+                    "UPDATE jobs SET stage='deleted' WHERE id=? AND stage!='done'",
+                    (key,),
+                )
+            count = len(page["bookmarks"]) + len(deleted)
+            offset += count
+            if count < 500:
+                break
+        db.execute("UPDATE sync SET since=?", (now - 1,))
+
+
+def advance(db, key, stage, **fields):
+    fields.update(stage=stage, error=None, failures=0, retry_at=0)
+    assignments = ",".join(f"{column}=?" for column in fields)
+    with db:
+        db.execute(
+            f"UPDATE jobs SET {assignments} WHERE id=? AND stage!='deleted'",
+            (*fields.values(), key),
+        )
+
+
+def prepare(db, job):
+    key = job["id"]
+    bookmark = json.loads(job["bookmark"])
+    article = source.extract(bookmark)
+    body = BeautifulSoup(article.pop("body"), "html.parser")
+    directory = DATA / f"build-{key}"
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir()
+    source.localize(body, directory, page_url(key))
+    info = ai.process(db, body, article["title"])
+    info.update(
+        article, id=key, url=bookmark["url"], saved=source.date(bookmark["time"])
+    )
+    html = PAGE.render(**info, body=str(body), contact=os.environ["CONTACT_EMAIL"])
+    (directory / "index.html").write_text(html)
+    target = SITE / str(key)
+    if target.exists():
+        shutil.rmtree(target)
+    directory.rename(target)
+    advance(db, key, "ready", info=json.dumps(info))
+
+
+def publish(db, key):
+    entries = [
+        json.loads(row[0])
+        for row in db.execute(
+            "SELECT info FROM jobs WHERE info IS NOT NULL ORDER BY json_extract(bookmark,'$.time') DESC,id DESC"
+        )
+    ]
+    (SITE / "index.html").write_text(PAGE.render(entries=entries))
+    subprocess.run(
+        [
+            "node_modules/.bin/wrangler",
+            "pages",
+            "deploy",
+            str(SITE),
+            "--project-name",
+            os.getenv("PAGES_PROJECT", "savings"),
+            "--branch",
+            "main",
+        ],
+        check=True,
+        timeout=600,
+    )
+    advance(db, key, "published")
+
+
+def parsed(key):
+    try:
+        result = api(f"/{key}/parse")["content"]
+    except httpx.HTTPStatusError as exc:
+        if (
+            exc.response.status_code == 400
+            and "parsed content unavailable" in exc.response.text.lower()
+        ):
+            return BeautifulSoup("", "html.parser")
+        raise
+    return BeautifulSoup(result["body"] or "", "html.parser")
+
+
+def compact(node):
+    # Cloudflare replaces visible email addresses with an encoded placeholder.
+    for email in node.select("[data-cfemail]"):
+        encoded = bytes.fromhex(email["data-cfemail"])
+        email.string = bytes(byte ^ encoded[0] for byte in encoded[1:]).decode()
+    return "".join(node.get_text().split())
+
+
+def write_back(db, job):
+    key = job["id"]
+    stage = job["stage"]
+    info = json.loads(job["info"])
+    html = (SITE / str(key) / "index.html").read_text()
+    page = BeautifulSoup(html, "html.parser")
+    broken = job["broken"]
+    if stage == "published":
+        remote = httpx.get(page_url(key), timeout=30).raise_for_status()
+        remote_text = BeautifulSoup(remote.content.decode(), "html.parser").select_one(
+            "#text"
+        )
+        if not remote_text or compact(remote_text) != compact(page.select_one("#text")):
+            raise ValueError("page_pending")
+        for image in page.select("img[src]"):
+            url = image["src"]
+            data = httpx.get(url, timeout=30).raise_for_status().content
+            if data != (SITE / str(key) / Path(url).name).read_bytes():
+                raise ValueError("image_pending")
+        original = parsed(key)
+        text = original.get_text(strip=True)
+        broken = (not text and not original.img) or not source.verified_text(text)
+        api(f"/{key}", {"description": info["summary"]})
+        if not broken and not info["bilingual"]:
+            advance(db, key, "done")
+            return
+        advance(db, key, "posting", broken=broken)
+        stage = "posting"
+    replacement = job["replacement"]
+    if stage == "posting":
+        if not replacement:
+            prefix = "[双语] " if info["bilingual"] else "[全文] "
+            saved = api(
+                payload=dict(
+                    url=page_url(key),
+                    title=prefix + info["title_zh"],
+                    description=info["summary"],
+                    content=str(page.article),
+                    canonicalize=False,
+                )
+            )
+            replacement = saved.get("bookmark", saved)["id"]
+        advance(db, key, "verify", replacement=replacement)
+        stage = "verify"
+    if stage == "verify":
+        actual = parsed(replacement)
+        text = compact(actual)
+        body = page.select_one("#text")
+        expected = compact(body)
+        heading = body.find(["h1", "h2"])
+        if heading and heading.a and heading.a.get_text(strip=True) == info["title"]:
+            expected = expected.removeprefix(compact(heading))
+        if (
+            not expected
+            or expected not in text
+            or len(actual.select("img")) < len(page.select("img"))
+        ):
+            raise ValueError("replacement_incomplete")
+        if not broken:
+            advance(db, key, "done")
+            return
+        advance(db, key, "archive")
+    api(f"/{key}/move", {"section": "archive"})
+    advance(db, key, "done")
+
+
+def process_jobs(db):
+    SITE.mkdir(parents=True, exist_ok=True)
+    pending = db.execute(
+        """SELECT id FROM jobs WHERE retry_at<=?
+        AND stage NOT IN ('deleted','removed','done')
+        ORDER BY stage='fetch', id""",
+        (time.time(),),
+    ).fetchall()
+    for (key,) in pending:
+        try:
+            job = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+            if job["stage"] == "fetch":
+                prepare(db, job)
+                job = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+            if job["stage"] == "ready":
+                publish(db, key)
+                job = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+            if job["stage"] != "deleted":
+                write_back(db, job)
+                logging.info("书签 %d 回写完成", key)
+        except source.Removed:
+            advance(db, key, "removed")
+        except Exception as exc:
+            reason = type(exc).__name__
+            if isinstance(exc, source.wechat.WeChatVerifyError):
+                reason = "verification_required"
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason += f" HTTP {exc.response.status_code}"
+            elif type(exc) is ValueError and str(exc).isidentifier():
+                reason = str(exc)
+            logging.warning("书签 %d 处理失败，稍后重试 %s", key, reason)
+            delay = min(86400, 300 * 2 ** min(9, job["failures"]))
+            with db:
+                db.execute(
+                    "UPDATE jobs SET error=?,failures=failures+1,retry_at=? WHERE id=?",
+                    (reason, int(time.time()) + delay, key),
+                )
+
+
+def sync(db):
+    initialize(db)
+    collect(db)
+    process_jobs(db)
+
+
+def poll(pending):
+    db = sqlite3.connect(DATA / "state.db", timeout=60)
+    while True:
+        try:
+            collect(db)
+            pending.set()
+        except Exception as exc:
+            logging.error("收藏同步失败 %s", type(exc).__name__)
+        time.sleep(60)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["sync", "run"])
+    args = parser.parse_args()
+    load_dotenv(Path(".env"))
+    required = [
+        "INSTAPAPER_ACCESS_TOKEN",
+        "OPENAI_API_KEY",
+        "SUMMARY_MODEL",
+        "TRANSLATION_MODEL",
+        "CONTACT_EMAIL",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_API_TOKEN",
+    ]
+    missing = [key for key in required if not os.getenv(key)]
+    if missing:
+        parser.error("缺少配置 " + ", ".join(missing))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    DATA.mkdir(exist_ok=True)
+    with (DATA / "sync.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        db = sqlite3.connect(DATA / "state.db", timeout=60)
+        if args.command == "sync":
+            sync(db)
+            return
+        initialize(db)
+        pending = threading.Event()
+        threading.Thread(target=poll, args=(pending,), daemon=True).start()
+        while pending.wait():
+            pending.clear()
+            try:
+                process_jobs(db)
+            except Exception as exc:
+                logging.error("同步失败 %s", type(exc).__name__)
