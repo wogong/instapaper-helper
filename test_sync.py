@@ -40,6 +40,7 @@ class SyncTest(unittest.TestCase):
                 SITE_URL="https://savings.example.org",
             )
         )
+        os.environ.pop("ARCHIVE_ORIGINAL_AFTER_BILINGUAL", None)
         self.deploy = self.enterContext(patch("helper.main.subprocess.run"))
         self.enterContext(patch("helper.source.check_url"))
         self.enterContext(
@@ -121,7 +122,7 @@ class SyncTest(unittest.TestCase):
             body = "当前环境异常" if key == 3 else "正常"
             if key in self.saved:
                 body = self.saved[key]["content"]
-            if key == 103 and self.incomplete:
+            if key in (102, 103) and self.incomplete:
                 body = "不完整"
             return httpx.Response(200, json={"content": {"body": body}})
         if path.endswith("/move"):
@@ -182,7 +183,9 @@ class SyncTest(unittest.TestCase):
         self.db.execute("UPDATE jobs SET retry_at=0")
         main.sync(self.db)
         main.sync(self.db)
-        self.assertEqual(self.archived, ["/api/2/bookmarks/3/move"])
+        self.assertEqual(
+            self.archived, ["/api/2/bookmarks/2/move", "/api/2/bookmarks/3/move"]
+        )
         self.assertEqual(self.calls.count("summary"), 3)
         self.assertEqual(self.calls.count("translation"), 1)
         self.assertEqual(
@@ -197,6 +200,16 @@ class SyncTest(unittest.TestCase):
                 0
             ],
             3,
+        )
+
+    def test_keep_original_after_bilingual(self):
+        os.environ["ARCHIVE_ORIGINAL_AFTER_BILINGUAL"] = "false"
+        self.incomplete = False
+        main.sync(self.db)
+        self.assertIn(102, self.saved)
+        self.assertEqual(self.archived, ["/api/2/bookmarks/3/move"])
+        self.assertEqual(
+            self.db.execute("SELECT stage FROM jobs WHERE id=2").fetchone()[0], "done"
         )
 
     def test_parsed_content_unavailable_differs_from_rate_limit(self):
@@ -215,6 +228,7 @@ class SyncTest(unittest.TestCase):
                 main.parsed(4)
 
     def test_timeout_after_saving_resumes_from_sync_feed(self):
+        self.incomplete = False
         original = main.api
 
         def lost_response(path="", payload=None, **params):

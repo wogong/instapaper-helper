@@ -214,7 +214,6 @@ def write_back(db, job):
     info = json.loads(job["info"])
     html = (SITE / str(key) / "index.html").read_text()
     page = BeautifulSoup(html, "html.parser")
-    broken = job["broken"]
     if stage == "published":
         remote = httpx.get(page_url(key), timeout=30).raise_for_status()
         remote_text = BeautifulSoup(remote.content.decode(), "html.parser").select_one(
@@ -266,9 +265,11 @@ def write_back(db, job):
             or len(actual.select("img")) < len(page.select("img"))
         ):
             raise ValueError("replacement_incomplete")
-        if not broken:
-            advance(db, key, "done")
-            return
+    archive_original = os.getenv("ARCHIVE_ORIGINAL_AFTER_BILINGUAL", "true")
+    if info["bilingual"] and archive_original.strip().lower() != "true":
+        advance(db, key, "done")
+        return
+    if stage == "verify":
         advance(db, key, "archive")
     api(f"/{key}/move", {"section": "archive"})
     advance(db, key, "done")
