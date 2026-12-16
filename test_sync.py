@@ -41,7 +41,7 @@ class SyncTest(unittest.TestCase):
             )
         )
         os.environ.pop("ARCHIVE_ORIGINAL_AFTER_BILINGUAL", None)
-        self.deploy = self.enterContext(patch("helper.main.subprocess.run"))
+        self.deploy = self.enterContext(patch("helper.main.subprocess")).run
         self.enterContext(patch("helper.source.check_url"))
         self.enterContext(
             patch.object(httpx.HTTPTransport, "handle_request", side_effect=self.handle)
@@ -165,8 +165,23 @@ class SyncTest(unittest.TestCase):
             [(step, key) for key in (1, 2, 3) for step in ("prepare", "write_back")],
         )
 
+    def test_index_failure_stops_deployment(self):
+        self.deploy.side_effect = RuntimeError("index failed")
+        main.sync(self.db)
+        self.assertEqual(
+            [call.args[0][0] for call in self.deploy.call_args_list],
+            ["node_modules/.bin/pagefind"] * 3,
+        )
+        ready = self.db.execute("SELECT count(*) FROM jobs WHERE stage='ready'")
+        self.assertEqual(ready.fetchone()[0], 3)
+        self.assertFalse(self.saved)
+
     def test_publish_retry_and_archive_only_after_verification(self):
-        self.deploy.side_effect = RuntimeError("offline")
+        def offline(command, **kwargs):
+            if command[0].endswith("wrangler"):
+                raise RuntimeError("offline")
+
+        self.deploy.side_effect = offline
         main.sync(self.db)
         self.assertFalse(self.saved)
         self.deploy.side_effect = None

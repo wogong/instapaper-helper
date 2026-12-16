@@ -16,6 +16,13 @@ header,footer,.entry {border-bottom:1px solid #8885;padding:1.4rem 0}
 footer,small,.original {font-size:.95rem;color:var(--quiet)}
 .entry a {font-size:1.2rem;font-weight:600;text-decoration:none}
 .entry p {margin:.35rem 0}
+{% if entries is defined %}
+input,button {font:inherit;color:inherit;background:transparent;border:1px solid #8888;border-radius:.4rem;padding:.35rem .8rem}
+input {width:100%;margin:1.4rem 0 .5rem}
+nav:not([hidden]) {display:flex;justify-content:space-between;align-items:center;margin-top:1.4rem}
+button {color:var(--accent);cursor:pointer}
+button:disabled {opacity:.45;cursor:default}
+{% endif %}
 .translation {display:inline-block;margin:.35rem 0 .5rem}
 aside,blockquote {margin:2rem 0;padding-left:1.2rem;border-left:3px solid var(--accent)}
 img,video {max-width:100%;height:auto}
@@ -25,6 +32,9 @@ td,th {padding:.3rem;border-bottom:1px solid #8885}
 <header><a href="/">Savings</a><a rel="alternate" href="/rss.xml">RSS</a></header>
 {% if entries is defined %}
 <main>
+<input hidden type="search" aria-label="搜索文章" placeholder="搜索标题、作者、摘要或全文">
+<small role="status"></small>
+<div id="articles">
 {% for entry in entries %}
 <div class="entry">
 <small>{{ entry.saved }} · {{ entry.source }}{% if entry.bilingual %} · 双语{% endif %}</small><br>
@@ -32,7 +42,95 @@ td,th {padding:.3rem;border-bottom:1px solid #8885}
 <p>{{ entry.summary }}</p>
 </div>
 {% endfor %}
+</div>
+<nav hidden aria-label="分页">
+<button id="previous">上一页</button>
+<span id="page"></span>
+<button id="next">下一页</button>
+</nav>
 </main>
+<script>
+const pageSize = 20
+const search = document.querySelector('input')
+const pager = document.querySelector('nav')
+const previous = document.querySelector('#previous')
+const next = document.querySelector('#next')
+const articles = document.querySelector('#articles')
+const statusLine = document.querySelector('[role="status"]')
+const entries = Array.from(articles.children)
+const byPath = new Map(entries.map(entry => [entry.querySelector('a').pathname, entry]))
+let page = 1
+let revision = 0
+let timer
+
+function resultEntry(result) {
+    const entry = byPath.get(result.url).cloneNode(true)
+    const excerpt = entry.querySelector('p')
+    excerpt.replaceChildren()
+    for (const [index, text] of result.excerpt.split(/<\/?mark>/).entries()) {
+        if (index % 2) {
+            const mark = document.createElement('mark')
+            mark.textContent = text
+            excerpt.append(mark)
+        } else {
+            excerpt.append(text)
+        }
+    }
+    return entry
+}
+
+async function render() {
+    const current = ++revision
+    const query = search.value.trim().normalize('NFKC')
+    const start = (page - 1) * pageSize
+    let count = entries.length
+    let items = entries.slice(start, start + pageSize)
+    if (query) {
+        pager.hidden = true
+        statusLine.textContent = '搜索中…'
+        try {
+            const pagefind = await import('/pagefind/pagefind.js')
+            const { results } = await pagefind.search(query)
+            if (current !== revision) return
+            count = results.length
+            const batch = results.slice(start, start + pageSize)
+            const data = await Promise.all(batch.map(result => result.data()))
+            if (current !== revision) return
+            items = data.map(resultEntry)
+        } catch (error) {
+            if (current !== revision) return
+            console.error(error)
+            statusLine.textContent = '全文搜索暂时不可用，请刷新重试'
+            articles.replaceChildren()
+            return
+        }
+    }
+    articles.replaceChildren(...items)
+    const pages = Math.ceil(count / pageSize)
+    statusLine.textContent = count ? `共 ${count} 篇` : '没有找到相关文章'
+    pager.hidden = pages <= 1
+    previous.disabled = page === 1
+    next.disabled = page >= pages
+    document.querySelector('#page').textContent = `${page} / ${pages}`
+}
+
+search.hidden = false
+search.oninput = () => {
+    page = 1
+    revision++
+    clearTimeout(timer)
+    pager.hidden = true
+    timer = setTimeout(render, search.value ? 180 : 0)
+}
+function changePage(delta) {
+    page += delta
+    render()
+    window.scrollTo(0, 0)
+}
+previous.onclick = () => changePage(-1)
+next.onclick = () => changePage(1)
+render()
+</script>
 {% else %}
 <article>
 <h1>{{ title_zh }}</h1>

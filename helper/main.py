@@ -172,6 +172,19 @@ def publish(db, key):
     write_rss(entries)
     subprocess.run(
         [
+            "node_modules/.bin/pagefind",
+            "--site",
+            str(SITE),
+            "--root-selector",
+            "article",
+            "--exclude-selectors",
+            "footer",
+        ],
+        check=True,
+        timeout=600,
+    )
+    subprocess.run(
+        [
             "node_modules/.bin/wrangler",
             "pages",
             "deploy",
