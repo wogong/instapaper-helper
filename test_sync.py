@@ -139,9 +139,18 @@ class SyncTest(unittest.TestCase):
             key = int(path.parent.name)
             documents = [path.read_text()]
             if key in (2, 3):
+                self.assertEqual(self.saved[100 + key]["description"], "摘要")
                 documents.append(self.saved[100 + key]["content"])
             for html in documents:
                 page = main.BeautifulSoup(html, "html.parser")
+                details = page.select_one("#text").find_previous_sibling("details")
+                self.assertIsNotNone(details)
+                self.assertNotIn("open", details.attrs)
+                self.assertEqual(details.summary.text, "AI 摘要")
+                self.assertEqual(details.p.text, "摘要")
+                self.assertEqual(
+                    [li.text for li in details.find_all("li")], ["甲", "乙", "丙"]
+                )
                 link = page.select_one("#text").find_previous_sibling().a
                 self.assertEqual(link["href"], f"https://example.org/{key}")
                 self.assertEqual(link.text, link["href"])
