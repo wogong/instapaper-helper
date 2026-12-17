@@ -135,9 +135,10 @@ render()
 <article>
 <h1>{{ title_zh }}</h1>
 {% if bilingual %}<p class="original">{{ title }}</p>{% endif %}
-<small>{% if author and author != source %}{{ author }} · {% endif %}{{ source }} · {{ published }} <a href="{{ url }}">阅读原文</a></small>
+<small>{% if author and author != source %}{{ author }} · {% endif %}{{ source }} · {{ published }}</small>
 <aside><h2>AI 摘要</h2><p>{{ summary }}</p>
 <ul>{% for point in key_points %}<li>{{ point }}</li>{% endfor %}</ul></aside>
+<p>原文链接：<a href="{{ url }}">{{ url }}</a></p>
 <div id="text">{{ body | safe }}</div>
 <footer>本文收录自<a href="{{ url }}">{{ source }}</a>，供个人阅读与学习。文章及图片版权归原权利人所有，AI 摘要及译文仅供参考，以原文为准。若您是权利人且不允许转载，请<a href="mailto:{{ contact }}">联系站长</a>，我们会及时移除。</footer>
 </article>

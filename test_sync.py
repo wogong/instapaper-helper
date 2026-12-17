@@ -129,6 +129,23 @@ class SyncTest(unittest.TestCase):
             self.archived.append(path)
         return httpx.Response(200, json={})
 
+    def test_new_articles_have_one_backup_with_source_before_body(self):
+        self.incomplete = False
+        main.sync(self.db)
+        main.sync(self.db)
+        pages = sorted(main.SITE.glob("*/index.html"))
+        self.assertEqual([path.parent.name for path in pages], ["1", "2", "3"])
+        for path in pages:
+            key = int(path.parent.name)
+            documents = [path.read_text()]
+            if key in (2, 3):
+                documents.append(self.saved[100 + key]["content"])
+            for html in documents:
+                page = main.BeautifulSoup(html, "html.parser")
+                link = page.select_one("#text").find_previous_sibling().a
+                self.assertEqual(link["href"], f"https://example.org/{key}")
+                self.assertEqual(link.text, link["href"])
+
     def test_rss_matches_homepage(self):
         main.sync(self.db)
         feed = ET.parse(main.SITE / "rss.xml")
