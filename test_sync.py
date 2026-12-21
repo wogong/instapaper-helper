@@ -41,6 +41,8 @@ class SyncTest(unittest.TestCase):
             )
         )
         os.environ.pop("ARCHIVE_ORIGINAL_AFTER_BILINGUAL", None)
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+        os.environ.pop("TELEGRAM_CHANNEL_ID", None)
         self.deploy = self.enterContext(patch("helper.main.subprocess")).run
         self.enterContext(patch("helper.source.check_url"))
         self.enterContext(
@@ -61,6 +63,8 @@ class SyncTest(unittest.TestCase):
         self.saved = {}
         self.archived = []
         self.incomplete = True
+        self.likes = {}
+        self.deleted = []
         main.sync(self.db)
         self.started = self.db.execute("select started from sync").fetchone()[0]
 
@@ -109,6 +113,11 @@ class SyncTest(unittest.TestCase):
                 key = int(payload["url"].strip("/").split("/")[-1]) + 100
                 self.saved[key] = payload
                 return httpx.Response(200, json={"id": key})
+            if url.params.get("section") == "liked":
+                items = [{"id": key} for key, liked in self.likes.items() if liked]
+                return httpx.Response(
+                    200, json={"bookmarks": items, "total": len(items)}
+                )
             if "since" not in url.params:
                 return httpx.Response(200, json={"bookmarks": []})
             items = [
@@ -116,7 +125,20 @@ class SyncTest(unittest.TestCase):
                 for i in range(4)
             ]
             items.append(dict(id=77, time=self.started + 1, url=main.page_url(2)))
-            return httpx.Response(200, json={"bookmarks": items})
+            for key, liked in self.likes.items():
+                items.append(
+                    dict(
+                        id=key,
+                        time=self.started,
+                        url=main.page_url(key - 100)
+                        if key > 100
+                        else "https://example.org",
+                        liked=liked,
+                    )
+                )
+            return httpx.Response(
+                200, json={"bookmarks": items, "deleted_ids": self.deleted}
+            )
         if path.endswith("/parse"):
             key = int(path.split("/")[-2])
             body = "当前环境异常" if key == 3 else "正常"
@@ -133,7 +155,7 @@ class SyncTest(unittest.TestCase):
         self.incomplete = False
         main.sync(self.db)
         main.sync(self.db)
-        pages = sorted(main.SITE.glob("*/index.html"))
+        pages = sorted(main.SITE.glob("[0-9]*/index.html"))
         self.assertEqual([path.parent.name for path in pages], ["1", "2", "3"])
         for path in pages:
             key = int(path.parent.name)
@@ -141,9 +163,11 @@ class SyncTest(unittest.TestCase):
             if key in (2, 3):
                 self.assertEqual(self.saved[100 + key]["description"], "摘要")
                 documents.append(self.saved[100 + key]["content"])
-            for html in documents:
+            for index, html in enumerate(documents):
                 page = main.BeautifulSoup(html, "html.parser")
-                details = page.select_one("#text").find_previous_sibling("details")
+                details = page.select_one(
+                    "#text details" if index else "article > details"
+                )
                 self.assertIsNotNone(details)
                 self.assertNotIn("open", details.attrs)
                 self.assertEqual(details.summary.text, "AI 摘要")
@@ -154,6 +178,65 @@ class SyncTest(unittest.TestCase):
                 link = page.select_one("#text").find_previous_sibling().a
                 self.assertEqual(link["href"], f"https://example.org/{key}")
                 self.assertEqual(link.text, link["href"])
+
+    def test_likes_follow_original_and_replacement_without_reposting(self):
+        self.incomplete = False
+        main.sync(self.db)
+        self.db.execute("DELETE FROM likes_page")
+        self.likes = {102: True, 2: True}
+        os.environ.update(TELEGRAM_BOT_TOKEN="test", TELEGRAM_CHANNEL_ID="@channel")
+        page = main.SITE / "likes/index.html"
+        with patch.object(httpx, "post") as post:
+            main.sync(self.db)
+            self.assertEqual(page.read_text().count('href="/2/"'), 1)
+            self.assertIn('href="/likes/"', (main.SITE / "index.html").read_text())
+            post.assert_not_called()
+            self.likes[2] = False
+            main.sync(self.db)
+            self.assertIn('href="/2/"', page.read_text())
+            self.deleted = [102]
+            self.likes = {1: True}
+            post.side_effect = [
+                httpx.ReadTimeout("timeout"),
+                httpx.Response(
+                    200,
+                    json={"ok": True},
+                    request=httpx.Request("POST", "https://api.telegram.org"),
+                ),
+            ]
+            main.sync(self.db)
+            self.assertNotIn('href="/2/"', page.read_text())
+            self.assertIn('href="/1/"', page.read_text())
+            main.sync(self.db)
+            main.sync(self.db)
+            self.assertEqual(post.call_count, 2)
+            payload = post.call_args.kwargs["json"]
+            self.assertEqual(payload["chat_id"], "@channel")
+            self.assertIn(main.page_url(1), payload["text"])
+            self.assertIn("摘要", payload["text"])
+            self.likes[1] = False
+            main.sync(self.db)
+            self.assertNotIn('href="/1/"', page.read_text())
+
+    def test_summary_survives_when_parser_keeps_only_inner_body(self):
+        page = main.BeautifulSoup(
+            "<article><details><summary>AI 摘要</summary><p>摘要</p></details>"
+            '<div id="text"><header>导航</header><div><p>这是文章的正文</p></div>'
+            "<footer>分享</footer></div></article>",
+            "html.parser",
+        )
+        content = main.BeautifulSoup(main.instapaper_content(page), "html.parser")
+        self.assertEqual(
+            content.select_one("#text > div").get_text(), "AI 摘要摘要这是文章的正文"
+        )
+        self.incomplete = False
+        with patch.object(
+            main,
+            "parsed",
+            return_value=main.BeautifulSoup("<p>摘要</p><p>节选</p>", "html.parser"),
+        ):
+            main.sync(self.db)
+        self.assertEqual(self.archived, ["/api/2/bookmarks/2/move"])
 
     def test_rss_matches_homepage(self):
         main.sync(self.db)
@@ -168,7 +251,9 @@ class SyncTest(unittest.TestCase):
         date = parsedate_to_datetime(items[0].findtext("pubDate"))
         self.assertEqual(date.timestamp(), self.started + 3)
         html = (main.SITE / "index.html").read_text()
-        self.assertIn('type="application/rss+xml" title="Savings" href="/rss.xml"', html)
+        self.assertIn(
+            'type="application/rss+xml" title="Savings" href="/rss.xml"', html
+        )
 
     def test_write_back_before_next_article(self):
         events = []
@@ -212,7 +297,13 @@ class SyncTest(unittest.TestCase):
         self.assertFalse(self.saved)
         self.deploy.side_effect = None
         self.db.execute("UPDATE jobs SET retry_at=0")
-        main.sync(self.db)
+        with self.assertLogs(level="WARNING") as logs:
+            main.sync(self.db)
+        self.assertRegex(
+            "\n".join(logs.output),
+            r"书签 2 .*replacement_incomplete stage=verify replacement=102 "
+            r"正文开头缺少完整摘要 正文字符数=3 摘要字符数=2",
+        )
         self.assertEqual(set(self.saved), {102, 103})
         self.assertEqual(self.saved[103]["title"], "[全文] example.org")
         html = self.saved[102]["content"]

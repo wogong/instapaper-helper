@@ -25,7 +25,7 @@
 3. 清洗源站 HTML，保留正文、标题层级、链接、列表、表格、图片说明及代码。移除脚本、事件属性和无关交互控件。下载全部正文图片并改写地址，微信图片优先检查 `data-src`。验证图片可读后再发布。
 4. 通过 OpenAI Compatible 接口生成摘要及译文。将处理结果和完成阶段保存到 SQLite，避免因发布失败重复调用模型。
 5. 生成静态首页和文章页，部署到 Cloudflare Pages。建议按原书签 ID 固定页面路径。检查线上正文和图片可访问后，按表中规则更新描述或提交新书签。
-6. 新书签携带页面 URL、标题、短摘要及完整 HTML。保存返回的书签 ID，核对正文首尾、双语段落和图片。若提交后响应丢失，先按页面 URL 查找已创建的书签，再决定是否重试。归档失败仅重试归档。
+6. 新书签携带页面 URL、标题、短摘要及完整 HTML。回写时将摘要移到正文容器开头。保存返回的书签 ID，确认解析后的完整摘要在前 512 个非空白字符内开始，允许首尾和图片被过滤。若提交后响应丢失，先按页面 URL 查找已创建的书签，再决定是否重试。归档失败仅重试归档。
 
 ## 摘要与翻译
 
@@ -35,6 +35,8 @@
 - 保留人名、产品名和常用技术术语，歧义术语首次出现时保留英文。跳过代码、命令、变量名和公式。长文按段落 ID 分批翻译，核对遗漏、重复和顺序，重试失败批次。
 
 ## 公开站点
+
+首页的 Likes 入口指向 `/likes/`。首次同步读取 Instapaper 的历史点赞，之后通过增量同步更新。原书签和回写书签任一被点赞，已收录的文章就会显示一次，按收藏时间倒序排列。取消全部点赞后移出列表。
 
 首页按收藏时间倒序排列。文章页公开展示全文、译文、原文标题、原作者、来源、原始发布时间和源站链接。缺失的元数据留空。公开转载需遵守来源许可。上线前填入站长联系方式。
 
@@ -96,6 +98,7 @@ curl --noproxy '*' --location --silent --show-error --max-time 20 \
 - `INSTAPAPER_ACCESS_TOKEN` 在 [注册应用](https://www.instapaper.com/developers/applications/create) 后进入 [应用列表](https://www.instapaper.com/developers/applications)，选择 Generate access token。参见 [个人账户认证](https://www.instapaper.com/developers/overview/authentication#accessing-your-own-account)。
 - `OPENAI_BASE_URL` 填写兼容 Chat Completions 的服务地址（通常以 `/v1` 结尾）。设置 `OPENAI_API_KEY`、`SUMMARY_MODEL`、`TRANSLATION_MODEL`，两个模型可以相同，均需按提示返回 JSON。
 - `CONTACT_EMAIL` 填写公开展示的站长邮箱。
+- 同时配置 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHANNEL_ID` 后，新增点赞在页面发布成功后推送标题、摘要和 Savings 链接。频道可填 @username 或 -100 开头的频道 ID，机器人需要频道发帖权限。历史点赞跳过推送，已成功发送的文章再次点赞也会跳过。推送失败在下轮同步重试。
 - `CLOUDFLARE_ACCOUNT_ID` 和 `CLOUDFLARE_API_TOKEN` 对应目标帐号及有 Pages 编辑权限的令牌。使用生产分支为 `main` 的 Direct Upload 项目，项目名默认 `savings`，可用 `PAGES_PROJECT` 设置。首次使用时在 Pages 项目中绑定 `SITE_URL` 对应的域名 `savings.wogong.net`。参见 [Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/) 和 [自定义域名](https://developers.cloudflare.com/pages/configuration/custom-domains/)。
 
 ```sh

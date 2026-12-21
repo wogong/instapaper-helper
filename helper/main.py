@@ -51,16 +51,39 @@ def initialize(db):
     db.row_factory = sqlite3.Row
     db.executescript("""
     CREATE TABLE IF NOT EXISTS sync(started INTEGER, since INTEGER);
+    CREATE TABLE IF NOT EXISTS likes(bookmark_id INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS likes_page(published TEXT);
+    CREATE TABLE IF NOT EXISTS telegram_sent(article_id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS answers(key TEXT PRIMARY KEY, result TEXT);
     CREATE TABLE IF NOT EXISTS jobs(
         id INTEGER PRIMARY KEY, bookmark TEXT, stage TEXT DEFAULT 'fetch',
         info TEXT, replacement INTEGER, broken INTEGER, error TEXT,
         failures INTEGER DEFAULT 0, retry_at INTEGER DEFAULT 0);
+    CREATE VIEW IF NOT EXISTS liked_articles AS
+        SELECT id,info FROM jobs WHERE info IS NOT NULL AND
+        (id IN (SELECT bookmark_id FROM likes) OR replacement IN (SELECT bookmark_id FROM likes));
     """)
 
 
 def collect(db):
     now = int(time.time())
+    if not db.execute("SELECT 1 FROM likes_page").fetchone():
+        with db:
+            offset = 0
+            while True:
+                page = api(section="liked", offset=offset, limit=500)
+                items = page["bookmarks"]
+                db.executemany(
+                    "INSERT OR IGNORE INTO likes VALUES (?)",
+                    [(item["id"],) for item in items],
+                )
+                offset += len(items)
+                if not items or offset >= page["total"]:
+                    break
+            db.execute("INSERT INTO likes_page VALUES (NULL)")
+            db.execute(
+                "INSERT OR IGNORE INTO telegram_sent SELECT id FROM liked_articles"
+            )
     cursor = db.execute("SELECT started,since FROM sync").fetchone()
     if not cursor:
         api(limit=1)
@@ -75,6 +98,10 @@ def collect(db):
             page = api(since=since, offset=offset, limit=500)
             deleted = page.get("deleted_ids", [])
             for item in page["bookmarks"]:
+                if item.get("liked"):
+                    db.execute("INSERT OR IGNORE INTO likes VALUES (?)", (item["id"],))
+                elif "liked" in item:
+                    db.execute("DELETE FROM likes WHERE bookmark_id=?", (item["id"],))
                 url = urlsplit(item.get("url") or "")
                 if url.hostname == urlsplit(site_url()).hostname:
                     key = url.path.strip("/")
@@ -98,6 +125,7 @@ def collect(db):
                 if added.rowcount:
                     logging.info("新收藏 %d 已入队", item["id"])
             for key in deleted:
+                db.execute("DELETE FROM likes WHERE bookmark_id=?", (key,))
                 db.execute(
                     "UPDATE jobs SET stage='deleted' WHERE id=? AND stage!='done'",
                     (key,),
@@ -160,7 +188,11 @@ def write_rss(entries):
     ET.ElementTree(rss).write(SITE / "rss.xml", encoding="utf-8", xml_declaration=True)
 
 
-def publish(db, key):
+def liked_ids(db):
+    return [row[0] for row in db.execute("SELECT id FROM liked_articles ORDER BY id")]
+
+
+def publish(db, key=None):
     entries = [
         dict(json.loads(info), saved_at=saved_at)
         for info, saved_at in db.execute(
@@ -169,6 +201,16 @@ def publish(db, key):
         )
     ]
     (SITE / "index.html").write_text(PAGE.render(entries=entries))
+    liked = liked_ids(db)
+    directory = SITE / "likes"
+    directory.mkdir(exist_ok=True)
+    (directory / "index.html").write_text(
+        PAGE.render(
+            entries=[entry for entry in entries if entry["id"] in liked],
+            likes=True,
+            title_zh="Likes",
+        )
+    )
     write_rss(entries)
     subprocess.run(
         [
@@ -197,7 +239,61 @@ def publish(db, key):
         check=True,
         timeout=600,
     )
-    advance(db, key, "published")
+    with db:
+        if not telegram_enabled():
+            db.executemany(
+                "INSERT OR IGNORE INTO telegram_sent VALUES (?)", [(i,) for i in liked]
+            )
+        db.execute("UPDATE likes_page SET published=?", (json.dumps(liked),))
+    if key is not None:
+        advance(db, key, "published")
+
+
+def telegram_enabled():
+    return os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHANNEL_ID")
+
+
+def sync_likes(db):
+    published = db.execute("SELECT published FROM likes_page").fetchone()[0]
+    liked = liked_ids(db)
+    if published != json.dumps(liked):
+        if db.execute("SELECT 1 FROM jobs WHERE stage='ready'").fetchone():
+            return
+        if (
+            published is None
+            and not db.execute("SELECT 1 FROM jobs WHERE info IS NOT NULL").fetchone()
+        ):
+            return
+        publish(db)
+    if not telegram_enabled():
+        return
+    pending = db.execute(
+        """SELECT id,info FROM liked_articles WHERE id NOT IN (SELECT article_id FROM telegram_sent)
+        AND id IN (SELECT value FROM json_each((SELECT published FROM likes_page))) ORDER BY id"""
+    ).fetchall()
+    for key, data in pending:
+        info = json.loads(data)
+        url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
+        message = f"{info['title_zh']}\n\n{info['summary']}\n\n{page_url(key)}"
+        try:
+            response = httpx.post(
+                url,
+                json={
+                    "chat_id": os.environ["TELEGRAM_CHANNEL_ID"],
+                    "text": message,
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            if not response.json()["ok"]:
+                raise ValueError("telegram_failed")
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            logging.warning(
+                "书签 %d Telegram 推送失败，稍后重试 %s", key, type(exc).__name__
+            )
+            return
+        with db:
+            db.execute("INSERT INTO telegram_sent VALUES (?)", (key,))
 
 
 def parsed(key):
@@ -219,6 +315,24 @@ def compact(node):
         encoded = bytes.fromhex(email["data-cfemail"])
         email.string = bytes(byte ^ encoded[0] for byte in encoded[1:]).decode()
     return "".join(node.get_text().split())
+
+
+class ReplacementIncomplete(ValueError):
+    pass
+
+
+def instapaper_content(page):
+    # Instapaper may keep only the inner article container and discard its siblings.
+    body = page.select_one("#text")
+    summary = page.select_one("article > details, article > aside")
+    if summary:
+        size = len(body.get_text(strip=True))
+        for block in body.find_all("div"):
+            if len(block.get_text(strip=True)) * 2 > size:
+                body = block
+        summary.name = "details"
+        body.insert(0, summary)
+    return str(page.article)
 
 
 def write_back(db, job):
@@ -257,7 +371,7 @@ def write_back(db, job):
                     url=page_url(key),
                     title=prefix + info["title_zh"],
                     description=info["summary"],
-                    content=str(page.article),
+                    content=instapaper_content(page),
                     canonicalize=False,
                 )
             )
@@ -267,17 +381,12 @@ def write_back(db, job):
     if stage == "verify":
         actual = parsed(replacement)
         text = compact(actual)
-        body = page.select_one("#text")
-        expected = compact(body)
-        heading = body.find(["h1", "h2"])
-        if heading and heading.a and heading.a.get_text(strip=True) == info["title"]:
-            expected = expected.removeprefix(compact(heading))
-        if (
-            not expected
-            or expected not in text
-            or len(actual.select("img")) < len(page.select("img"))
-        ):
-            raise ValueError("replacement_incomplete")
+        summary = "".join(info["summary"].split())
+        if not summary or summary not in text[: 512 + len(summary)]:
+            raise ReplacementIncomplete(
+                f"stage=verify replacement={replacement} 正文开头缺少完整摘要 "
+                f"正文字符数={len(text)} 摘要字符数={len(summary)}"
+            )
     archive_original = os.getenv("ARCHIVE_ORIGINAL_AFTER_BILINGUAL", "true")
     if info["bilingual"] and archive_original.strip().lower() != "true":
         advance(db, key, "done")
@@ -312,19 +421,25 @@ def process_jobs(db):
             advance(db, key, "removed")
         except Exception as exc:
             reason = type(exc).__name__
-            if isinstance(exc, source.wechat.WeChatVerifyError):
+            details = ""
+            if isinstance(exc, ReplacementIncomplete):
+                reason = "replacement_incomplete"
+                details = f" {exc}"
+            elif isinstance(exc, source.wechat.WeChatVerifyError):
                 reason = "verification_required"
-            if isinstance(exc, httpx.HTTPStatusError):
+            elif isinstance(exc, httpx.HTTPStatusError):
                 reason += f" HTTP {exc.response.status_code}"
             elif type(exc) is ValueError and str(exc).isidentifier():
                 reason = str(exc)
-            logging.warning("书签 %d 处理失败，稍后重试 %s", key, reason)
+            logging.warning("书签 %d 处理失败，稍后重试 %s%s", key, reason, details)
             delay = min(86400, 300 * 2 ** min(9, job["failures"]))
             with db:
                 db.execute(
                     "UPDATE jobs SET error=?,failures=failures+1,retry_at=? WHERE id=?",
                     (reason, int(time.time()) + delay, key),
                 )
+
+    sync_likes(db)
 
 
 def sync(db):
