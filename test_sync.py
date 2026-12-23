@@ -5,11 +5,14 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from bs4 import BeautifulSoup
 from openai import OpenAI
+from PIL import Image
 from helper import main
 
 
@@ -358,6 +361,44 @@ class SyncTest(unittest.TestCase):
         ):
             with self.assertRaises(httpx.HTTPStatusError):
                 main.parsed(4)
+
+    def test_source_download_sends_browser_user_agent(self):
+        def handle(request):
+            blocked = "python-httpx" in request.headers["user-agent"]
+            return httpx.Response(403 if blocked else 200)
+
+        with patch.object(httpx.HTTPTransport, "handle_request", side_effect=handle):
+            self.assertEqual(
+                main.source.download("https://example.org/1").status_code, 200
+            )
+
+    def test_images_are_downloaded_with_article_referer(self):
+        image = BytesIO()
+        Image.new("RGB", (1, 1)).save(image, "PNG")
+
+        def handle(request):
+            allowed = request.headers.get("referer") == "https://example.org/1"
+            return httpx.Response(200 if allowed else 403, content=image.getvalue())
+
+        body = BeautifulSoup('<img src="https://cdn.example.org/a.png">', "html.parser")
+        with patch.object(httpx.HTTPTransport, "handle_request", side_effect=handle):
+            main.source.localize(
+                body, main.DATA, main.page_url(1), "https://example.org/1"
+            )
+        self.assertEqual(body.img["src"], main.page_url(1) + "1.png")
+
+    def test_author_drops_text_next_to_byline_link(self):
+        html = (
+            '<article><div class="author-meta"><a href="/authors/erik-hoel">Erik Hoel</a>'
+            " <span>no. 45</span></div><p>English body</p></article>"
+        )
+        with patch.object(
+            httpx.HTTPTransport,
+            "handle_request",
+            return_value=httpx.Response(200, text=html),
+        ):
+            article = main.source.extract(dict(url="https://example.org/1"))
+        self.assertEqual(article["author"], "Erik Hoel")
 
     def test_timeout_after_saving_resumes_from_sync_feed(self):
         self.incomplete = False

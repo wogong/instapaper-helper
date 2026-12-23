@@ -156,7 +156,7 @@ def prepare(db, job):
     if directory.exists():
         shutil.rmtree(directory)
     directory.mkdir()
-    source.localize(body, directory, page_url(key))
+    source.localize(body, directory, page_url(key), bookmark["url"])
     info = ai.process(db, body, article["title"])
     info.update(
         article, id=key, url=bookmark["url"], saved=source.date(bookmark["time"])

@@ -14,6 +14,10 @@ from bs4 import BeautifulSoup
 from PIL import Image
 
 
+# Some sites reject the default python-httpx User-Agent with 403.
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
 class Removed(Exception):
     pass
 
@@ -34,10 +38,13 @@ def check_url(url):
             raise ValueError("private_address")
 
 
-def download(url):
+def download(url, referer=None):
+    headers = {"User-Agent": USER_AGENT}
+    if referer:
+        headers["Referer"] = referer
     for _ in range(8):
         check_url(url)
-        response = httpx.get(url, timeout=30)
+        response = httpx.get(url, headers=headers, timeout=30)
         if response.has_redirect_location:
             url = urljoin(str(response.url), response.headers["location"])
             continue
@@ -83,6 +90,11 @@ def extract(bookmark):
             title = meta.title or title
             author = meta.author or author
             published = meta.date or published
+        # trafilatura may append text next to the byline, such as an issue number.
+        for link in document.select('a[href*="/author"]'):
+            name = " ".join(link.get_text().split())
+            if name and author.startswith(name + " "):
+                author = name
         root = max(
             document.find_all("article"),
             key=lambda tag: len(tag.get_text(strip=True)),
@@ -128,7 +140,7 @@ def extract(bookmark):
     )
 
 
-def localize(body, directory: Path, page_url):
+def localize(body, directory: Path, page_url, referer):
     images = {}
     for image in body.select("img"):
         src = image.get("src")
@@ -136,7 +148,8 @@ def localize(body, directory: Path, page_url):
             image.decompose()
             continue
         if src not in images:
-            response = download(src)
+            # Image CDNs with hotlink protection require the article as Referer.
+            response = download(src, referer)
             data = response.content
             if response.headers.get("content-type", "").startswith("image/svg+xml"):
                 data = resvg_py.svg_to_bytes(svg_string=response.text, width=1200, dpi=96)
